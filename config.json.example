@@ -1,0 +1,11 @@
+{
+  "root": "文献采集库",
+  "max_pages": 100,
+  "page_size": 50,
+  "interval": 0.8,
+  "retries": 18,
+  "field": "题名/关键词",
+  "skip_done": true,
+  "require_doi": true,
+  "hotlist_dir": "文献采集库\\_导出接口"
+}

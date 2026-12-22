@@ -1,0 +1,23 @@
+# 运行产生的数据与配置（不要提交）
+文献采集库/
+*.xml
+progress.json
+progress.json.bak*
+topics.json
+config.json
+*.log
+_采集日志.txt
+_停止采集.txt
+_导出接口/
+
+# 打包产物
+dist/
+build/
+*.spec
+__pycache__/
+*.pyc
+
+# 系统
+Thumbs.db
+desktop.ini
+.DS_Store

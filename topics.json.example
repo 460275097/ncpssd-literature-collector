@@ -1,0 +1,32 @@
+[
+ {
+  "idx": 1,
+  "folder": "01 demo-household-finance",
+  "title": "示例题目一：家庭金融",
+  "code": "demo-household-finance",
+  "keywords": [
+   "家庭金融",
+   "居民资产",
+   "家庭负债",
+   "household finance",
+   "household debt"
+  ],
+  "kw_source": "示例（可自行修改）",
+  "pin": true
+ },
+ {
+  "idx": 2,
+  "folder": "02 demo-pension",
+  "title": "示例题目二：养老保障",
+  "code": "demo-pension",
+  "keywords": [
+   "养老保障",
+   "养老保险",
+   "个人养老金",
+   "pension system",
+   "social security"
+  ],
+  "kw_source": "示例（可自行修改）",
+  "pin": false
+ }
+]
