@@ -1564,7 +1564,7 @@ class App(tk.Tk):
         ttk.Label(top, text="衍生检索词：一行一个，或用逗号/顿号分隔（中英文都行）").pack(anchor="w", padx=14, pady=(12, 2))
         txt = tk.Text(top, height=16, wrap="word", font=("Microsoft YaHei UI", 10))
         txt.pack(fill="both", expand=True, padx=14)
-        txt.insert("1.0", "示例：\n家庭金融\n居民负债\nhousehold finance")
+        txt.insert("1.0", "示例：\n绿色低碳\n碳达峰\nlow-carbon transition")
 
         r = ttk.Frame(top)
         r.pack(fill="x", padx=14, pady=8)

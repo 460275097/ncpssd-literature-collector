@@ -1,31 +1,19 @@
 [
  {
   "idx": 1,
-  "folder": "01 demo-household-finance",
-  "title": "示例题目一：家庭金融",
-  "code": "demo-household-finance",
-  "keywords": [
-   "家庭金融",
-   "居民资产",
-   "家庭负债",
-   "household finance",
-   "household debt"
-  ],
+  "folder": "01 demo-low-carbon",
+  "title": "示例题目一：绿色低碳发展",
+  "code": "demo-low-carbon",
+  "keywords": ["绿色低碳", "碳达峰", "碳中和", "carbon neutrality", "low-carbon transition"],
   "kw_source": "示例（可自行修改）",
   "pin": true
  },
  {
   "idx": 2,
-  "folder": "02 demo-pension",
-  "title": "示例题目二：养老保障",
-  "code": "demo-pension",
-  "keywords": [
-   "养老保障",
-   "养老保险",
-   "个人养老金",
-   "pension system",
-   "social security"
-  ],
+  "folder": "02 demo-digital-economy",
+  "title": "示例题目二：数字经济",
+  "code": "demo-digital-economy",
+  "keywords": ["数字经济", "数字化转型", "digital economy", "digital transformation"],
   "kw_source": "示例（可自行修改）",
   "pin": false
  }
