@@ -4,7 +4,7 @@
 =================================================
 功能
 1. 按「题目 → 衍生检索词」结构自动采集文献题录（题名/刊名/年/期/起止页/作者/关键词/摘要/DOI…）
-2. 采集结果按  <落库目录>\<题目文件夹>\<衍生词>\articles.xml  存档
+2. 采集结果按  <落库目录>/<题目文件夹>/<衍生词>/articles.xml  存档
 3. 可选单个衍生词、某个题目的全部词，或 39 个题目全批量，按题目显示进度
 4. 自动翻页直到该检索词结果取完（默认上限 100 页，可改）
 5. 浏览数据：按题目/衍生词查看题录与摘要，支持全文关键字搜索
@@ -22,6 +22,7 @@ import ssl
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -39,6 +40,15 @@ if getattr(sys, "frozen", False):          # 打包成 exe 后，配置就放在
     APP_DIR = Path(sys.executable).resolve().parent
 else:
     APP_DIR = Path(__file__).resolve().parent
+REC_LIMIT = 3000          # 表格一次最多画多少行（库里更多，用搜索缩小范围）
+
+
+def resolve_dir(p):
+    """配置里的相对路径按「程序所在目录」解析，这样整个文件夹拷到别的电脑也能直接用。"""
+    q = Path(str(p)).expanduser()
+    return q if q.is_absolute() else (APP_DIR / q)
+
+
 CONFIG_PATH = APP_DIR / "config.json"
 PROGRESS_PATH = APP_DIR / "progress.json"
 TOPICS_PATH = APP_DIR / "topics.json"
@@ -54,8 +64,56 @@ FIELDS = {
     "刊名":       lambda t: f'(CNEM=*{t}* OR CNEME={t})',
 }
 
+PS_HELPER_SRC = r"""# 采集软件用的取数帮手：Python 被官网拦时，由它代发请求，把官网返回的 JSON 原样吐出来
+param(
+    [Parameter(Mandatory = $true)][string]$Search,
+    [Parameter(Mandatory = $true)][string]$Term,
+    [string]$Page = '1',
+    [string]$PageSize = '50',
+    [string]$Field = '题名/关键词'
+)
+$ErrorActionPreference = 'Stop'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+$UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+$base = 'https://www.ncpssd.cn'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$body = @{
+    search              = $Search
+    pageNum             = $Page
+    pageSize            = $PageSize
+    sort                = ''
+    sType               = '0'
+    ajaxKeys            = $Term
+    customShowCondition = ('{0}="{1}"' -f $Field, $Term)
+}
+$s = $null
+try { $null = Invoke-WebRequest "$base/Literature/articlelist?nav=0" -UseBasicParsing -TimeoutSec 25 -UserAgent $UA -SessionVariable s } catch {}
+$err = ''
+for ($t = 1; $t -le 6; $t++) {
+    try {
+        $p = @{
+            Uri             = "$base/searchHandler/search"
+            Method          = 'POST'
+            Body            = $body
+            ContentType     = 'application/x-www-form-urlencoded; charset=UTF-8'
+            Headers         = @{ 'X-Requested-With' = 'XMLHttpRequest'; 'Referer' = "$base/Literature/articlelist?nav=0" }
+            TimeoutSec      = 50
+            UseBasicParsing = $true
+            UserAgent       = $UA
+        }
+        if ($s) { $p.WebSession = $s }
+        $r = Invoke-WebRequest @p
+        if ($r.Content.Length -gt 60) { [Console]::Out.Write($r.Content); exit 0 }
+        $err = '返回内容过短'
+    } catch { $err = $_.Exception.Message }
+    Start-Sleep -Milliseconds (600 + $t * 800)
+}
+[Console]::Error.Write("fetch failed: $err")
+exit 3
+"""
+
 DEFAULT_CONFIG = {
-    "root": str(Path.home() / "文献采集库"),
+    "root": "文献采集库",
     "max_pages": 100,
     "page_size": 50,
     "interval": 0.8,
@@ -63,7 +121,7 @@ DEFAULT_CONFIG = {
     "field": "题名/关键词",
     "skip_done": True,
     "require_doi": True,          # 没有 DOI 的文献一律不入库
-    "hotlist_dir": str(Path.home() / "文献采集库" / "_导出接口"),   # 给外部系统信息库读的导出目录
+    "hotlist_dir": "文献采集库/_导出接口",   # 给外部系统信息库读的导出目录
 }
 
 BAD_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]+')
@@ -140,11 +198,53 @@ class Collector:
         self.pwsh = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
         self.on_transport = None
 
+    def _helper_path(self):
+        """取数帮手脚本：程序目录里有就用它，没有（比如只拷了 exe）就自动写一份到临时目录"""
+        try:
+            if self.ps_helper.exists():
+                return self.ps_helper
+        except Exception:
+            pass
+        p = Path(tempfile.gettempdir()) / "_ncpssd_fetch.ps1"
+        try:
+            p.write_text(PS_HELPER_SRC, encoding="utf-8-sig")
+        except Exception:
+            pass
+        return p
+
+    def _raw_curl(self, term, page_num, field):
+        """第三个通道：系统自带 curl.exe（Win10 1803 以后都有）"""
+        builder = FIELDS.get(field, FIELDS["题名/关键词"])
+        exe = shutil.which("curl") or r"C:\Windows\System32\curl.exe"
+        args = [exe, "-s", "-S", "-L", "--max-time", "70", "-A", UA,
+                "-H", "X-Requested-With: XMLHttpRequest",
+                "-H", f"Referer: {BASE}/Literature/articlelist?nav=0",
+                "--data-urlencode", f"search={builder(term)}",
+                "--data-urlencode", f"pageNum={page_num}",
+                "--data-urlencode", f"pageSize={self.page_size}",
+                "--data-urlencode", "sort=",
+                "--data-urlencode", "sType=0",
+                "--data-urlencode", f"ajaxKeys={term}",
+                "--data-urlencode", f'customShowCondition={field}="{term}"',
+                f"{BASE}/searchHandler/search"]
+        last = ""
+        for _ in range(2):
+            try:
+                p = subprocess.run(args, capture_output=True, timeout=90,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                text = p.stdout.decode("utf-8", "replace").strip()
+                if p.returncode == 0 and len(text) >= 60:
+                    return text
+                last = p.stderr.decode("utf-8", "replace").strip() or f"退出码 {p.returncode}"
+            except Exception as e:
+                last = str(e)
+            time.sleep(2)
+        raise RuntimeError(f"curl 通道失败：{last}")
+
     def _raw_ps(self, term, page_num, field):
         builder = FIELDS.get(field, FIELDS["题名/关键词"])
-        if not self.ps_helper.exists():
-            raise RuntimeError("缺少取数帮手 _fetch.ps1")
-        args = [self.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(self.ps_helper),
+        helper = self._helper_path()
+        args = [self.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(helper),
                 "-Search", builder(term), "-Term", term, "-Page", str(page_num),
                 "-PageSize", str(self.page_size), "-Field", field]
         last = ""
@@ -228,23 +328,42 @@ class Collector:
             "ajaxKeys": term,
             "customShowCondition": f'{field}="{term}"',
         }
-        if self.use_ps:
-            raw = self._raw_ps(term, page_num, field)
-        else:
+        errors = []
+        if not self.use_ps:
             try:
                 raw = self._raw(f"{BASE}/searchHandler/search", data=data,
                                 retries=(2 if not self.ps_checked else retries))
                 self.ps_checked = True
+                return self._parse(raw)
             except Exception as e:
-                self.use_ps = True
+                errors.append(("直连", str(e)[:120]))
                 self.ps_checked = True
-                self.ps_reason = str(e)
-                if self.on_transport:
-                    try:
-                        self.on_transport(self.ps_reason)
-                    except Exception:
-                        pass
-                raw = self._raw_ps(term, page_num, field)
+                self._report_transport("直连被拦，自动改用本机 PowerShell 取数")
+        try:
+            raw = self._raw_ps(term, page_num, field)
+            self.use_ps = True
+            return self._parse(raw)
+        except Exception as e:
+            errors.append(("PowerShell", str(e)[:120]))
+        try:
+            raw = self._raw_curl(term, page_num, field)
+            self.use_ps = True
+            self._report_transport("改用系统 curl 取数")
+            return self._parse(raw)
+        except Exception as e:
+            errors.append(("curl", str(e)[:120]))
+        raise RuntimeError("三条取数通道都失败了 → " + "；".join(f"{k}：{v}" for k, v in errors))
+
+    def _report_transport(self, text):
+        if self.on_transport:
+            try:
+                self.on_transport(text)
+            except Exception:
+                pass
+        self.ps_reason = text
+
+    @staticmethod
+    def _parse(raw):
         js = json.loads(raw)
         d = js.get("data") or {}
         rows = d.get("rows") or []
@@ -482,10 +601,14 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("文献采集软件 · 国家哲学社会科学文献中心（NCPSSD）")
-        self.geometry("1280x820")
-        self.minsize(1120, 720)
+        self.geometry("1460x920")
+        self.minsize(1180, 780)
 
         self.cfg = {**DEFAULT_CONFIG, **load_json(CONFIG_PATH, {})}
+        self.cfg["root"] = str(resolve_dir(self.cfg.get("root") or DEFAULT_CONFIG["root"]))
+        if not str(self.cfg.get("hotlist_dir") or "").strip():
+            self.cfg["hotlist_dir"] = str(Path(self.cfg["root"]) / "_导出接口")
+        self.cfg["hotlist_dir"] = str(resolve_dir(self.cfg["hotlist_dir"]))
         self.topics = load_json(TOPICS_PATH, [])
         self.topics.sort(key=lambda t: (0 if t.get("pin") else 1, t.get("idx", 999)))
         self.progress = load_json(PROGRESS_PATH, {})
@@ -496,6 +619,7 @@ class App(tk.Tk):
         self.worker = None
         self.collector = Collector(self.cfg["page_size"], self.cfg["interval"], self.cfg.get("retries", 18), self._retry_log)
 
+        self.root = Path(self.cfg["root"])
         self._records_cache = {}      # path -> (mtime, [records])
         self._browse_records = []     # 当前浏览的记录
         self._detail_map = {}
@@ -520,11 +644,16 @@ class App(tk.Tk):
         style.configure("Title.TLabel", font=("Microsoft YaHei UI", 15, "bold"))
         style.configure("Sub.TLabel", font=("Microsoft YaHei UI", 9), foreground="#666")
         style.configure("Go.TButton", font=("Microsoft YaHei UI", 10, "bold"))
-        style.configure("TButton", font=base, padding=(10, 5))
+        style.configure("TButton", font=base, padding=(8, 3))
+        style.configure("Tag.TButton", font=("Microsoft YaHei UI", 9), padding=(6, 2))
+        style.configure("Go.TLabel", font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("Tip.TLabel", font=("Microsoft YaHei UI", 8), foreground="#777")
+        style.configure("TLabelframe", padding=4)
+        style.configure("TLabelframe.Label", font=("Microsoft YaHei UI", 9, "bold"))
 
     # ---------------------------------------------------------------- 界面
     def _build_ui(self):
-        head = ttk.Frame(self, padding=(14, 10, 14, 4))
+        head = ttk.Frame(self, padding=(12, 6, 12, 2))
         head.pack(fill="x")
         ttk.Label(head, text="文献采集软件", style="Title.TLabel").pack(side="left")
         ttk.Label(head, text="  国家哲学社会科学文献中心 · 题录自动采集 / 浏览 / 统计",
@@ -533,12 +662,12 @@ class App(tk.Tk):
         self.lbl_root.pack(side="right")
 
         self.nb = ttk.Notebook(self)
-        self.nb.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+        self.nb.pack(fill="both", expand=True, padx=8, pady=(2, 8))
 
-        self.tab_collect = ttk.Frame(self.nb, padding=10)
-        self.tab_browse = ttk.Frame(self.nb, padding=10)
-        self.tab_stats = ttk.Frame(self.nb, padding=10)
-        self.tab_setting = ttk.Frame(self.nb, padding=10)
+        self.tab_collect = ttk.Frame(self.nb, padding=6)
+        self.tab_browse = ttk.Frame(self.nb, padding=6)
+        self.tab_stats = ttk.Frame(self.nb, padding=6)
+        self.tab_setting = ttk.Frame(self.nb, padding=6)
         self.nb.add(self.tab_collect, text="① 采集")
         self.nb.add(self.tab_browse, text="② 浏览数据")
         self.nb.add(self.tab_stats, text="③ 统计")
@@ -554,7 +683,7 @@ class App(tk.Tk):
     def _build_collect(self):
         f = self.tab_collect
 
-        box = ttk.LabelFrame(f, text=" 采集范围 ", padding=10)
+        box = ttk.LabelFrame(f, text=" 采集范围 ", padding=6)
         box.pack(fill="x")
 
         r1 = ttk.Frame(box)
@@ -588,8 +717,8 @@ class App(tk.Tk):
         self.btn_one.pack(side="left")
         self.btn_topic = ttk.Button(r2, text="采集该题目的全部词", command=self.start_topic)
         self.btn_topic.pack(side="left", padx=8)
-        self.btn_all = ttk.Button(r2, text="开始全部 39 题（批量）", command=self.start_all)
-        self.btn_all.pack(side="left", padx=8)
+        self.btn_all = self.btn_all2 = ttk.Button(r2, text=f"开始全部 {len(self.topics)} 题（批量）", command=self.start_all)
+        self.btn_all2.pack(side="left", padx=8)
         self.btn_pause = ttk.Button(r2, text="暂停", command=self.toggle_pause, state="disabled")
         self.btn_pause.pack(side="left", padx=8)
         self.btn_stop = ttk.Button(r2, text="停止", command=self.stop_work, state="disabled")
@@ -608,7 +737,7 @@ class App(tk.Tk):
         ttk.Button(r3, text="检索并保存到「自定义」", command=self.start_free).pack(side="left")
         ttk.Button(r3, text="＋ 新建题目 / 加衍生词", command=self.add_topic_dialog).pack(side="left", padx=14)
 
-        prog = ttk.LabelFrame(f, text=" 进度 ", padding=10)
+        prog = ttk.LabelFrame(f, text=" 进度 ", padding=6)
         prog.pack(fill="x", pady=8)
         self.lbl_overall = ttk.Label(prog, text="空闲中 · 等待开始")
         self.lbl_overall.pack(anchor="w")
@@ -617,7 +746,7 @@ class App(tk.Tk):
         self.lbl_current = ttk.Label(prog, text="", foreground="#1a6b3c")
         self.lbl_current.pack(anchor="w")
 
-        table = ttk.LabelFrame(f, text=" 39 个题目进度 ", padding=(6, 6))
+        table = ttk.LabelFrame(f, text=f" {len(self.topics)} 个题目进度 ", padding=(4, 4))
         table.pack(fill="both", expand=True)
         cols = ("idx", "title", "terms", "done", "count", "status")
         self.tv = ttk.Treeview(table, columns=cols, show="headings", height=10)
@@ -671,28 +800,44 @@ class App(tk.Tk):
     # ============================================================ 浏览页
     def _build_browse(self):
         f = self.tab_browse
-        top = ttk.Frame(f)
-        top.pack(fill="x", pady=(0, 6))
-        ttk.Label(top, text="搜索已下载数据").pack(side="left")
-        self.ent_search = ttk.Entry(top, width=34)
-        self.ent_search.pack(side="left", padx=6)
-        self.ent_search.bind("<Return>", lambda e: self.do_search())
-        ttk.Button(top, text="搜索", command=self.do_search).pack(side="left")
-        ttk.Button(top, text="重置", command=self.reload_browse).pack(side="left", padx=6)
-        ttk.Button(top, text="打开原始网页", command=self.open_selected_url).pack(side="left", padx=6)
-        self.lbl_search = ttk.Label(top, text="", style="Sub.TLabel")
-        self.lbl_search.pack(side="left", padx=10)
-        ttk.Button(top, text="导出当前列表 CSV", command=self.export_current_csv).pack(side="right")
 
+        # ---------- 第一行：实时搜索 ----------
+        bar = ttk.Frame(f)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="实时搜索", style="Go.TLabel").pack(side="left")
+        self.var_search = tk.StringVar()
+        self.ent_search = ttk.Entry(bar, textvariable=self.var_search, font=("Microsoft YaHei UI", 10))
+        self.ent_search.pack(side="left", fill="x", expand=True, padx=(6, 6))
+        self.ent_search.bind("<KeyRelease>", self._on_search_key)
+        self.ent_search.bind("<Return>", lambda e: self._apply_filter())
+        ttk.Button(bar, text="清空", width=6, command=self._clear_search).pack(side="left")
+        ttk.Button(bar, text="打开原文", width=9, command=self.open_selected_url).pack(side="right")
+        ttk.Button(bar, text="导出CSV", width=9, command=self.export_current_csv).pack(side="right", padx=4)
+        self.lbl_search = ttk.Label(bar, text="", style="Sub.TLabel", anchor="e", width=34)
+        self.lbl_search.pack(side="right", padx=6)
+
+        # ---------- 第二行：范围 + 提示 ----------
+        bar2 = ttk.Frame(f)
+        bar2.pack(fill="x", pady=(2, 3))
+        ttk.Label(bar2, text="搜索范围", style="Sub.TLabel").pack(side="left")
+        self.var_scope = tk.StringVar(value="all")
+        ttk.Radiobutton(bar2, text="全部库", value="all", variable=self.var_scope,
+                        command=self._apply_filter).pack(side="left", padx=(6, 0))
+        ttk.Radiobutton(bar2, text="只看当前选中", value="sel", variable=self.var_scope,
+                        command=self._apply_filter).pack(side="left", padx=(6, 0))
+        ttk.Label(bar2, text="可搜：题名 刊名 年 期 页码 作者 关键词 摘要 DOI ISSN 类型 机构 网址 衍生词（空格=同时满足）",
+                  style="Tip.TLabel").pack(side="left", padx=10)
+
+        # ---------- 主体：左树 + 右表/详情 ----------
         pan = ttk.Panedwindow(f, orient="horizontal")
         pan.pack(fill="both", expand=True)
 
-        left = ttk.LabelFrame(pan, text=" 题目 / 衍生词 ", padding=4)
-        self.tv_tree = ttk.Treeview(left, columns=("n",), show="tree headings", height=20)
+        left = ttk.LabelFrame(pan, text=" 题目 / 衍生词 ", padding=2)
+        self.tv_tree = ttk.Treeview(left, columns=("n",), show="tree headings", height=18)
         self.tv_tree.heading("#0", text="题目 / 衍生词")
         self.tv_tree.heading("n", text="条数")
-        self.tv_tree.column("#0", width=270)
-        self.tv_tree.column("n", width=60, anchor="center")
+        self.tv_tree.column("#0", width=215, stretch=True)
+        self.tv_tree.column("n", width=52, anchor="center", stretch=False)
         ts = ttk.Scrollbar(left, orient="vertical", command=self.tv_tree.yview)
         self.tv_tree.configure(yscrollcommand=ts.set)
         self.tv_tree.pack(side="left", fill="both", expand=True)
@@ -701,44 +846,62 @@ class App(tk.Tk):
         pan.add(left, weight=1)
 
         right = ttk.Frame(pan)
-        right_top = ttk.Frame(right)
-        right_top.pack(fill="both", expand=True)
-        cols = ("title", "journal", "year", "issue", "page", "author", "doi")
-        self.tv_rec = ttk.Treeview(right_top, columns=cols, show="headings", height=12)
-        hd = {"title": ("题名", 300), "journal": ("刊名", 130), "year": ("年", 52),
-              "issue": ("期", 44), "page": ("页", 62), "author": ("作者", 110), "doi": ("DOI", 130)}
+        pan.add(right, weight=6)
+
+        cols = ("title", "journal", "year", "issue", "page", "author", "keywords", "doi")
+        self.tv_rec = ttk.Treeview(right, columns=cols, show="headings", height=16)
+        hd = {"title": ("题名", 380), "journal": ("刊名", 130), "year": ("年", 46),
+              "issue": ("期", 44), "page": ("起止页", 76), "author": ("作者", 140),
+              "keywords": ("关键词", 150), "doi": ("DOI", 160)}
         for c, (t, w) in hd.items():
             self.tv_rec.heading(c, text=t)
-            self.tv_rec.column(c, width=w, anchor="w" if c in ("title", "journal", "author") else "center")
-        rs = ttk.Scrollbar(right_top, orient="vertical", command=self.tv_rec.yview)
+            self.tv_rec.column(c, width=w, minwidth=40,
+                               anchor="w" if c in ("title", "journal", "author", "keywords", "doi") else "center",
+                               stretch=(c == "title"))
+        rs = ttk.Scrollbar(right, orient="vertical", command=self.tv_rec.yview)
         self.tv_rec.configure(yscrollcommand=rs.set)
-        self.tv_rec.pack(side="left", fill="both", expand=True)
-        rs.pack(side="right", fill="y")
+        self.tv_rec.grid(row=0, column=0, sticky="nsew")
+        rs.grid(row=0, column=1, sticky="ns")
+        xs = ttk.Scrollbar(right, orient="horizontal", command=self.tv_rec.xview)
+        self.tv_rec.configure(xscrollcommand=xs.set)
+        xs.grid(row=1, column=0, sticky="ew")
+        right.rowconfigure(0, weight=3)
+        right.columnconfigure(0, weight=1)
         self.tv_rec.bind("<<TreeviewSelect>>", self._on_rec_select)
         self.tv_rec.bind("<Double-1>", lambda e: self.open_selected_url())
 
-        right_bot = ttk.Frame(right)
-        right_bot.pack(fill="both", expand=False, pady=(6, 0))
-        self.txt_detail = tk.Text(right_bot, height=11, wrap="word", font=("Microsoft YaHei UI", 10))
-        ds = ttk.Scrollbar(right_bot, orient="vertical", command=self.txt_detail.yview)
-        self.txt_detail.configure(yscrollcommand=ds.set, state="disabled", background="#fbfbfb")
+        # 关键词标签行（点一下即按该词筛选）
+        self.tag_holder = ttk.Frame(right)
+        self.tag_holder.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+
+        # 详情
+        det = ttk.LabelFrame(right, text=" 详细信息（双击上面某行 = 打开原文） ", padding=2)
+        det.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(3, 0))
+        right.rowconfigure(3, weight=2)
+        self.txt_detail = tk.Text(det, height=11, wrap="word", font=("Microsoft YaHei UI", 9),
+                                  background="#fbfbfb", relief="flat")
+        ds = ttk.Scrollbar(det, orient="vertical", command=self.txt_detail.yview)
+        self.txt_detail.configure(yscrollcommand=ds.set, state="disabled")
         self.txt_detail.pack(side="left", fill="both", expand=True)
         ds.pack(side="right", fill="y")
 
-        pan.add(right, weight=3)
+        self._search_after = None
+        self._flat = []            # 全库记录
+        self._lib_ready = False
+        self._scope_items = []     # 当前选中节点的记录
         self.after(300, self.reload_browse)
 
+    # ---------------------------------------------------------------- 路径与 XML
     def _term_dir(self, topic, term):
-        return Path(self.cfg["root"]) / safe_name(topic["folder"]) / safe_name(term)
+        return self.root / safe_name(topic["folder"]) / safe_name(term)
 
     def _all_term_dirs(self):
-        """返回 [(题目信息, 词, 目录)]，含 39 个题目与「自定义/其他」目录"""
-        root = Path(self.cfg["root"])
+        """返回 [(题目信息, 词, 目录)]，含各题目与「自定义/其他」目录"""
         out = []
-        if not root.exists():
+        if not self.root.exists():
             return out
         for t in self.topics:
-            tdir = root / safe_name(t["folder"])
+            tdir = self.root / safe_name(t["folder"])
             for term in t["keywords"]:
                 out.append((t, term, tdir / safe_name(term)))
         for d in self._extra_dirs():
@@ -748,15 +911,14 @@ class App(tk.Tk):
         return out
 
     def _extra_dirs(self):
-        """根目录下不属于 39 个题目的文件夹（如“自定义”）"""
-        root = Path(self.cfg["root"])
-        if not root.exists():
+        """根目录下不属于题目清单的文件夹（如“自定义”）"""
+        if not self.root.exists():
             return []
         topic_dirs = {safe_name(t["folder"]) for t in self.topics}
-        return [d for d in sorted(root.iterdir())
+        return [d for d in sorted(self.root.iterdir())
                 if d.is_dir() and d.name not in topic_dirs and not d.name.startswith("_")]
 
-    def _terms_in(self, d: Path):
+    def _terms_in(self, d):
         try:
             return sorted([p for p in d.iterdir()
                            if p.is_dir() and (p / "articles.xml").exists()],
@@ -764,7 +926,7 @@ class App(tk.Tk):
         except Exception:
             return []
 
-    def _load_xml(self, path: Path):
+    def _load_xml(self, path):
         try:
             mt = path.stat().st_mtime
         except Exception:
@@ -797,95 +959,223 @@ class App(tk.Tk):
         self._records_cache[path] = (mt, recs)
         return recs
 
-    def reload_browse(self):
-        self._records_cache.clear()
-        self.tv_tree.delete(*self.tv_tree.get_children())
-        root = Path(self.cfg["root"])
-        total_all = 0
+    # ---------------------------------------------------------------- 库读取（后台线程）
+    def _rec_blob(self, r):
+        return " ".join([
+            r.get("title", ""), r.get("journal", ""), r.get("year", ""), r.get("issue", ""),
+            r.get("page", ""), r.get("author", ""), r.get("keywords", ""), r.get("abstract", ""),
+            r.get("doi", ""), r.get("issn", ""), r.get("type", ""), r.get("org", ""),
+            r.get("url", ""), r.get("url_ncpssd", ""), r.get("term", ""), r.get("topic", ""),
+        ]).lower()
+
+    def _scan_library(self):
+        """（后台线程调用）读取全库，返回 (树数据, 全部记录)"""
+        items, flat = [], []
+        root = self.root
         for t in self.topics:
             tdir = root / safe_name(t["folder"])
-            items, cnt = [], 0
+            cnt, kids = 0, []
             for term in t["keywords"]:
-                f = tdir / safe_name(term) / "articles.xml"
-                n = len(self._load_xml(f)) if f.exists() else 0
+                fpath = tdir / safe_name(term) / "articles.xml"
+                n = 0
+                if fpath.exists():
+                    for r in self._load_xml(fpath):
+                        r["term"], r["topic"] = term, t["title"]
+                        r["_blob"] = self._rec_blob(r)
+                        flat.append(r)
+                        n += 1
+                kids.append((f"t{t['idx']}|{term}", term, n))
                 cnt += n
-                items.append((term, n))
-            total_all += cnt
-            tid = self.tv_tree.insert("", "end", iid=f"t{t['idx']}", open=False,
-                                      text=f'{t["idx"]:02d} {t["title"][:40]}', values=(cnt,))
-            for term, n in items:
-                self.tv_tree.insert(tid, "end", iid=f"t{t['idx']}|{term}", text=f"    {term}", values=(n,))
+            items.append((f"t{t['idx']}", f'{t["idx"]:02d} {t["title"]}', cnt, kids))
         for d in self._extra_dirs():
-            terms = self._terms_in(d)
-            cnt = sum(len(self._load_xml(p / "articles.xml")) for p in terms)
-            total_all += cnt
-            gid = self.tv_tree.insert("", "end", iid=f"x|{d.name}",
-                                      text=f'其他：{d.name}', values=(cnt,))
-            for p in terms:
-                n = len(self._load_xml(p / "articles.xml"))
-                self.tv_tree.insert(gid, "end", iid=f"x|{d.name}|{p.name}",
-                                    text=f"    {p.name}", values=(n,))
-        self.lbl_search.config(text=f"共 {total_all} 条题录 · 目录 {root}")
-        if self.tv_tree.get_children():
+            cnt, kids = 0, []
+            for p in self._terms_in(d):
+                n = 0
+                for r in self._load_xml(p / "articles.xml"):
+                    r["term"], r["topic"] = p.name, d.name
+                    r["_blob"] = self._rec_blob(r)
+                    flat.append(r)
+                    n += 1
+                kids.append((f"x|{d.name}|{p.name}", p.name, n))
+                cnt += n
+            items.append((f"x|{d.name}", f"其他：{d.name}", cnt, kids))
+        return items, flat
+
+    def reload_browse(self, force=False):
+        if not self.root.exists():
+            self._set_detail(f"落库目录还不存在：\n{self.root}\n\n"
+                             f"如果是刚拿到便携版，请确认「文献采集库」文件夹和 exe 放在同一层；\n"
+                             f"也可以在「④ 设置」里把落库目录改成已有数据的位置。")
+            self.lbl_search.config(text="未找到数据目录")
+            return
+        self.lbl_search.config(text="正在读取已下载数据…")
+        if force:
+            self._records_cache.clear()
+        threading.Thread(target=self._scan_worker, daemon=True).start()
+
+    def _scan_worker(self):
+        try:
+            items, flat = self._scan_library()
+            self.msg_q.put(("browse_ready", items, flat))
+        except Exception as e:
+            self.msg_q.put(("log", f"读取库出错：{e}"))
+
+    def _fill_tree(self, items):
+        keep = None
+        sel = self.tv_tree.selection()
+        if sel:
+            keep = sel[0]
+        for iid in self.tv_tree.get_children():
+            self.tv_tree.delete(iid)
+        for iid, text, cnt, kids in items:
+            self.tv_tree.insert("", "end", iid=iid, text=text, values=(cnt,), open=False)
+            for kid, ktext, kn in kids:
+                self.tv_tree.insert(iid, "end", iid=kid, text=f"    {ktext}", values=(kn,))
+        if keep and self.tv_tree.exists(keep):
+            self.tv_tree.selection_set(keep)
+            self.tv_tree.see(keep)
+        elif self.tv_tree.get_children():
             first = self.tv_tree.get_children()[0]
             self.tv_tree.selection_set(first)
-            self.tv_tree.focus(first)
-            self._on_browse_tree()
 
+    # ---------------------------------------------------------------- 选中节点
     def _on_browse_tree(self, _evt=None):
         sel = self.tv_tree.selection()
         if not sel:
             return
         iid = sel[0]
-        root = Path(self.cfg["root"])
+        root = self.root
+        self._scope_items = []
         if iid.startswith("x|"):
             parts = iid.split("|")
-            if len(parts) == 3:                      # 某目录下的某个词
-                f = root / parts[1] / parts[2] / "articles.xml"
-                self._show_records(self._load_xml(f))
-            else:                                    # 整个“其他”目录
-                recs, seen = [], set()
+            if len(parts) == 3:
+                fpath = root / parts[1] / parts[2] / "articles.xml"
+                self._scope_items = [(r, parts[1], parts[2]) for r in self._load_xml(fpath)]
+            else:
+                seen = set()
                 for p in self._terms_in(root / parts[1]):
                     for r in self._load_xml(p / "articles.xml"):
-                        k = (r["title"], r["journal"], r["year"], r["issue"], r["page"])
+                        k = (r["title"], r["journal"], r["year"], r["page"], r["doi"])
                         if k in seen:
                             continue
                         seen.add(k)
-                        recs.append(r)
-                self._show_records(recs)
-            return
-        if "|" in iid:
+                        self._scope_items.append((r, parts[1], p.name))
+        elif "|" in iid:
             tix, term = iid.split("|", 1)
             t = next((x for x in self.topics if f"t{x['idx']}" == tix), None)
             if not t:
                 return
-            f = self._term_dir(t, term) / "articles.xml"
-            self._show_records(self._load_xml(f))
+            fpath = self._term_dir(t, term) / "articles.xml"
+            self._scope_items = [(r, t["title"], term) for r in self._load_xml(fpath)]
         else:
             t = next((x for x in self.topics if f"t{x['idx']}" == iid), None)
             if not t:
                 return
-            recs, seen = [], set()
+            seen = set()
             for term in t["keywords"]:
                 for r in self._load_xml(self._term_dir(t, term) / "articles.xml"):
-                    k = (r["title"], r["journal"], r["year"], r["issue"], r["page"])
+                    k = (r["title"], r["journal"], r["year"], r["page"], r["doi"])
                     if k in seen:
                         continue
                     seen.add(k)
-                    recs.append(r)
-            self._show_records(recs)
+                    self._scope_items.append((r, t["title"], term))
+        self.var_scope.set("sel")
+        self._apply_filter()
 
-    def _show_records(self, recs):
-        self._browse_records = recs
+    # ---------------------------------------------------------------- 实时过滤
+    def _on_search_key(self, evt=None):
+        if evt is not None and evt.keysym in ("Up", "Down", "Left", "Right", "Prior", "Next",
+                                              "Home", "End", "Tab", "Shift_L", "Control_L",
+                                              "Alt_L", "Escape"):
+            return
+        if self._search_after:
+            try:
+                self.after_cancel(self._search_after)
+            except Exception:
+                pass
+        self._search_after = self.after(180, self._apply_filter)
+
+    def _clear_search(self):
+        self.var_search.set("")
+        self.var_scope.set("all")
+        self._apply_filter()
+
+    def _tag_search(self, word):
+        self.var_search.set(word)
+        self.var_scope.set("all")
+        self._apply_filter()
+
+    def _apply_filter(self):
+        self._search_after = None
+        if not self._lib_ready:
+            self.lbl_search.config(text="正在读取数据…")
+            return
+        q = self.var_search.get().strip().lower()
+        tokens = [x for x in re.split(r"\s+", q) if x]
+        if self.var_scope.get() == "sel":
+            base = self._scope_items
+        else:
+            base = [(r, r.get("topic", ""), r.get("term", "")) for r in self._flat]
+        out, seen = [], set()
+        for rec, topic, term in base:
+            if tokens:
+                blob = rec.get("_blob") or self._rec_blob(rec)
+                if not all(t in blob for t in tokens):
+                    continue
+            k = (rec.get("title"), rec.get("journal"), rec.get("year"),
+                 rec.get("page"), rec.get("doi"))
+            if k in seen:
+                continue
+            seen.add(k)
+            out.append((rec, topic, term))
+        self._show_records(out)
+        scope_txt = "全部库" if self.var_scope.get() == "all" else "当前选中"
+        more = f"，显示前 {REC_LIMIT} 条" if len(out) > REC_LIMIT else ""
+        self.lbl_search.config(text=f"{scope_txt} · 命中 {len(out)} 条{more}")
+
+    def _show_records(self, items):
+        """items: [(记录, 题目, 衍生词)]"""
+        self._records_view = items
+        self._browse_records = [x[0] for x in items]
         self.tv_rec.delete(*self.tv_rec.get_children())
         self._detail_map.clear()
-        for i, r in enumerate(recs[:5000]):
+        for i, (r, topic, term) in enumerate(items[:REC_LIMIT]):
             iid = str(i)
             self.tv_rec.insert("", "end", iid=iid,
-                               values=(r["title"][:60], r["journal"][:18], r["year"],
-                                       r["issue"], r["page"], r["author"][:20], r["doi"][:28]))
+                               values=(r.get("title", "")[:80], r.get("journal", "")[:24],
+                                       r.get("year", ""), r.get("issue", ""), r.get("page", ""),
+                                       r.get("author", "")[:28], r.get("keywords", "")[:36],
+                                       r.get("doi", "")[:36]))
             self._detail_map[iid] = r
-        self._set_detail(f"共 {len(recs)} 条。点击表格中的某一行查看摘要等详细信息。")
+        for w in self.tag_holder.winfo_children():
+            w.destroy()
+        n = len(items)
+        self._set_detail(f"共 {n} 条。" + ("（列表只显示前 %d 条，用搜索框缩小范围即可看到其余）" % REC_LIMIT if n > REC_LIMIT else "")
+                         + "\n\n点上面某一行看摘要原文、DOI、原文网址；双击该行 = 浏览器打开原文。")
+
+    def _build_tag_row(self, rec):
+        for w in self.tag_holder.winfo_children():
+            w.destroy()
+        term = rec.get("term") or ""
+        kws, seen_k = [], set()
+        for k in re.split(r"[;；,，、/]", rec.get("keywords") or ""):
+            k = k.strip()
+            if k and k not in seen_k:
+                seen_k.add(k)
+                kws.append(k)
+        chips = ([("衍生词", term)] if term else []) + [("关键词", k) for k in kws[:22]]
+        if not chips:
+            return
+        ttk.Label(self.tag_holder, text="点标签即筛选：", style="Sub.TLabel").grid(row=0, column=0, sticky="w")
+        row, col = 0, 1
+        for kind, v in chips:
+            txt = f"#{v}"
+            b = ttk.Button(self.tag_holder, text=txt, style="Tag.TButton",
+                           command=lambda x=v: self._tag_search(x))
+            b.grid(row=row, column=col, sticky="w", padx=2, pady=1)
+            col += 1
+            if col > 9:
+                col, row = 1, row + 1
 
     def _on_rec_select(self, _evt=None):
         sel = self.tv_rec.selection()
@@ -894,23 +1184,23 @@ class App(tk.Tk):
         r = self._detail_map.get(sel[0])
         if not r:
             return
-        url = r.get("url") or "（该条未保存原始网址）"
+        url = r.get("url") or "（该条没有保存原文网址）"
         url2 = r.get("url_ncpssd") or ""
         txt = (
-            f'题名：{r["title"]}\n'
-            f'刊名：{r["journal"]}    年：{r["year"]}    期：{r["issue"]}    起止页：{r["page"]}\n'
-            f'作者：{r["author"]}\n'
-            f'关键词：{r["keywords"]}\n'
-            f'DOI：{r["doi"]}    ISSN：{r["issn"]}    类型：{r["type"]}\n'
-            f'机构：{r["org"]}\n'
-            f'来源词：{r["source"]}\n'
-            f'原文网址（DOI，双击直接打开）：{url}\n'
+            f'题名：{r.get("title", "")}\n'
+            f'刊名：{r.get("journal", "")}    年：{r.get("year", "")}    期：{r.get("issue", "")}    '
+            f'起止页：{r.get("page", "")}\n'
+            f'作者：{r.get("author", "")}\n'
+            f'关键词：{r.get("keywords", "")}\n'
+            f'DOI：{r.get("doi", "")}    ISSN：{r.get("issn", "")}    类型：{r.get("type", "")}\n'
+            f'机构：{r.get("org", "")}\n'
+            f'来源：题目「{r.get("topic", "")}」· 衍生词「{r.get("term", "")}」\n'
+            f'原文网址（双击这一行直接打开）：{url}\n'
             + (f'站内页面（备用）：{url2}\n' if url2 else '')
-            + f'（双击这一行 = 用浏览器打开原文；也可点上方“打开原始网页”按钮）\n'
-            f'{"-" * 60}\n'
-            f'摘要：\n{r["abstract"]}\n'
+            + f'{"-" * 58}\n摘要：\n{r.get("abstract", "")}\n'
         )
         self._set_detail(txt)
+        self._build_tag_row(r)
 
     def open_selected_url(self):
         sel = self.tv_rec.selection()
@@ -933,26 +1223,7 @@ class App(tk.Tk):
         self.txt_detail.config(state="disabled")
 
     def do_search(self):
-        kw = self.ent_search.get().strip().lower()
-        if not kw:
-            self.reload_browse()
-            return
-        recs, seen = [], set()
-        for t, term, d in self._all_term_dirs():
-            f = d / "articles.xml"
-            if not f.exists():
-                continue
-            for r in self._load_xml(f):
-                k = (r["title"], r["journal"], r["year"], r["issue"], r["page"])
-                if k in seen:
-                    continue
-                blob = " ".join([r["title"], r["author"], r["keywords"], r["abstract"],
-                                 r["journal"], r["doi"]]).lower()
-                if kw in blob:
-                    seen.add(k)
-                    recs.append(r)
-        self._show_records(recs)
-        self.lbl_search.config(text=f'搜索“{self.ent_search.get().strip()}”命中 {len(recs)} 条')
+        self._apply_filter()
 
     def export_current_csv(self):
         if not self._browse_records:
@@ -967,11 +1238,13 @@ class App(tk.Tk):
         with open(p, "w", encoding="utf-8-sig", newline="") as fh:
             w = csv.writer(fh)
             w.writerow(["题名", "刊名", "年", "期", "起止页", "作者", "关键词", "DOI", "ISSN",
-                        "机构", "原始网址", "摘要", "来源词"])
+                        "类型", "机构", "原始网址", "摘要", "题目", "衍生词"])
             for r in self._browse_records:
-                w.writerow([r["title"], r["journal"], r["year"], r["issue"], r["page"],
-                            r["author"], r["keywords"], r["doi"], r["issn"], r["org"],
-                            r.get("url", ""), r["abstract"], r["source"]])
+                w.writerow([r.get("title", ""), r.get("journal", ""), r.get("year", ""),
+                            r.get("issue", ""), r.get("page", ""), r.get("author", ""),
+                            r.get("keywords", ""), r.get("doi", ""), r.get("issn", ""),
+                            r.get("type", ""), r.get("org", ""), r.get("url", ""),
+                            r.get("abstract", ""), r.get("topic", ""), r.get("term", "")])
         messagebox.showinfo("完成", f"已导出 {len(self._browse_records)} 条到：\n{p}")
 
     # ============================================================ 统计页
@@ -1173,7 +1446,14 @@ class App(tk.Tk):
         os.startfile(str(p))
 
     def save_settings(self):
-        self.cfg["root"] = self.ent_root.get().strip() or DEFAULT_CONFIG["root"]
+        new_root = self.ent_root.get().strip() or DEFAULT_CONFIG["root"]
+        try:
+            nr = Path(new_root).expanduser()
+            new_root = str(nr.relative_to(APP_DIR)) if nr.is_absolute() and APP_DIR in nr.parents else new_root
+        except Exception:
+            pass
+        self.cfg["root"] = new_root
+        self.root = resolve_dir(new_root)
         self.cfg["hotlist_dir"] = self.ent_hot.get().strip() or DEFAULT_CONFIG["hotlist_dir"]
         try:
             self.cfg["page_size"] = int(self.sp_size.get())
@@ -1538,6 +1818,12 @@ class App(tk.Tk):
                         text=("✔ 官网可通，可以开始采集" if ok else "✘ 官网当前打不开（站点故障，稍后再试）"),
                         foreground=("#1a6b3c" if ok else "#b3261e"))
                     self._log(msg)
+                elif kind == "browse_ready":
+                    items, flat = msg[1], msg[2]
+                    self._flat = flat
+                    self._lib_ready = True
+                    self._fill_tree(items)
+                    self._on_browse_tree()
                 elif kind == "refresh_browse":
                     pass
                 elif kind == "finished":
